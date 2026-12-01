@@ -1,58 +1,55 @@
-# AddRmsNormQwen3 — 昇腾 910B 融合残差归一化算子
+# 2026 上海昇腾算子黑客松 — 全部参赛题目与实现
 
-2026 上海昇腾算子黑客松「算子手术赛」（`addrmsnormqwen3_debug`）的参赛实现，总成绩第二名。把 Qwen3 推理里的残差相加（Residual Add）和均方根层归一化（RMSNorm）融合成一次算子执行，以 Kernel 直调方式跑在单卡 Ascend 910B（`dav-2201` / CANN 9.1.0）上。
+四道 Ascend C 算子题加一道理论题的赛题原文、提交版算子源码和逐版优化记录。全部跑在单卡昇腾 910B（`dav-2201` / CANN 9.1.0）的 Kernel 直调工程上，开发机是 910B4（20 AIC / 40 AIV），评测机是 910B2（24 AIC / 48 AIV）。
 
-线上最高 **72.47 分**，16 个测试点全 Pass，测试点 11 以 `12.097 μs` 并列全站第一。
+账号 `tututu366`，赛事平台 CANNJudge。作者的其他项目与文章：[liangyue.site](https://liangyue.site)。
 
-作者的其他项目与文章：[liangyue.site](https://liangyue.site)。
+## 成绩
 
-## 算子做什么
+| 题 | 平台标识 | 终榜分数 | 名次 | 计分方式 | 目录 |
+| --- | --- | ---: | --- | --- | --- |
+| 算子生成赛题1 Softmax | `softmax_test` | 62.74 | 3 / 51 | latest | [01-softmax/](01-softmax/) |
+| 算子生成赛题2 QuantBatchMatmulV3Pertoken | `quantbmmv3p` | 69.93 | 4 / 57 | best | [02-quantbmm/](02-quantbmm/) |
+| 算子生成赛题3 AddLora | `addlora_test` | 54.24 | 15 / 51 | best | [03-addlora/](03-addlora/) |
+| 算子手术赛 AddRmsNormQwen3 | `addrmsnormqwen3_debug` | 72.85 | 9 / 67 | best | [04-addrmsnorm/](04-addrmsnorm/) |
+| 昇腾基础知识题 | `kntest1` | 100（满分） | — | best | [05-kntest1/](05-kntest1/) |
+
+四道代码题分数合计 259.76，按这个口径在全部选手里第 3（前两名分别是 278.70 和 269.18，都只认真做了三道题）。这是按平台榜单 API 自算的合计口径，官方总榜的加权规则可能不同。
+
+计分规则：全部测试点精度 PASS 才有有效成绩，任一点未过记 0 分。单点得分 `100 / [1 + ln(t / TBest) / ln 1.5]`，TBest 是全站最优用时，随更优提交动态刷新——所以**不同时刻的分数不能直接比较**，比赛中看到的分数普遍高于终榜重算的分数。
+
+## 四道题分别在做什么
+
+- **Softmax**：1D～8D 动态 shape、任意归约轴（含负轴）的数值稳定 Softmax。难点在归约轴位置分流——尾轴走单趟 Online Softmax，首轴 / 中间轴要优化跨步搬运。
+- **QuantBatchMatmulV3Pertoken**：W8A8 Per-Token 动态量化矩阵乘。INT8 进 Cube、INT32 累加、FP32 双轴反量化、FP16 出。难点在退化维和小 N 的 layout 选择。
+- **AddLora**：多租户 LoRA 融合，两级矩阵乘加按 indices 动态分组，未命中行要逐位保持原值。难点在两级矩阵乘的片上融合与 Cube/Vector 协同。
+- **AddRmsNormQwen3**（手术赛）：接手一份有 TODO 和性能瓶颈的遗留算子，先补全再调优。难点在小形状的核启动开销和零标量同步。
+
+## 每个目录里有什么
 
 ```
-s    = fp32(x1) + fp32(x2)              FP32 精确残差和，不提前舍入
-rstd = 1 / sqrt(mean(s^2, -1) + eps)    输出恒为 float32
-y    = bf16((s * rstd) * fp32(gamma))
-x    = bf16(s)
+01-softmax/      题目.md  kernel.asc（终版）  kernel-v2.asc（回滚基线）  优化说明.md
+02-quantbmm/     题目.md  kernel.asc  优化说明.md
+03-addlora/      题目.md  kernel.asc  kernel-safe.asc（零 malloc 保底版）  优化说明.md
+04-addrmsnorm/   README.md  题目.md  kernel.asc  kernel-ag-v4.asc  kernel-v32.asc  优化说明.md
+05-kntest1/      README.md（理论题，满分，无源码产物）
+平台与环境.md     平台 JSON API、硬件参数、提交审计规则、踩过的坑
 ```
 
-输入 x1、x2 是 bfloat16，支持 2D～4D，末维 ∈ [1, 4096]（含非 32 字节对齐的质数维），总元素数 ≤ 33,554,432。
+`题目.md` 是按平台 `/api/problems/<id>` 返回的原始描述整理的，含数学语义、形状约束、精度判定表、核函数入口契约和平台给的 `reference.py`。`优化说明.md` 记每一版的瓶颈诊断、真机实测数字和回退原因，包括失败的版本。
 
-## 文件
-
-| 文件 | md5 前 8 位 | 内容 |
-| --- | --- | --- |
-| [kernel.asc](kernel.asc) | `3bfe7b4f` | 终版算子实现。47 固定例 + 220 随机例全过，极小 / 中 / 大 / 点 11 全档快于 `v32` |
-| [kernel-ag-v4.asc](kernel-ag-v4.asc) | `07aaab95` | 并列终版，另一条优化线。47 固定例 + 200 随机例全过，对 `v32` 23 形状 19 胜 3 平 0 退化 |
-| [kernel-v32.asc](kernel-v32.asc) | `217ecb7b` | 中间版，两份终版共同的实测基线 |
-| [题目.md](题目.md) | — | 赛题原文整理：数学语义、形状约束、精度判定表、计分规则 |
-| [优化说明.md](优化说明.md) | — | v1 到终版每一版的瓶颈诊断、真机实测数字与回退原因 |
-
-本题按最好一次计分，两份终版都提交取最高分。
-
-## 实现要点
-
-- **纯矢量直调入口**：`extern "C" __global__ __vector__` 跳过矩阵核唤醒与两波拆核。改掉入口修饰符这一项就让 8 个极小测试点各省 0.60–0.81 μs，线上从 48.75 分升到 63.67 分。
-- **零标量同步**：`WholeReduceSum` 连续输出行平方和，`Brcb` 把 rstd 广播成 32 字节块后用 `BinaryRepeatParams` 批量缩放，整个核内没有 `GetValue`，也就没有向量与标量之间的事件往返。初版是每行两次同步，大用例上这一项就占掉 20 μs 量级。
-- **零 TQue 裸 UB 布局**：绕开 `TQue` / `TPipe` 的槽位与同步开销，手管 188 KB UB 预算与硬件事件。终版在 Host 侧按 1536 字节（48 个 UB bank）和 512 字节（16 个 bank group）两个周期精确求解缓冲区偏移，避开 Bank Group 仲裁冲突。
-- **三流水真重叠**：`MTE3_MTE2` 与 `MTE2_V` 事件按缓冲槽拆开，`x` 写回一完成就释放输入缓冲去预取下一个 tile，和当前 tile 的 `y` 写回并行。
-- **极小形状专用核**：`elems <= 1024 && rows <= 32` 走单核 `tiny_fast` / `tiny_gen` 入口，20 字节参数、静态 UB 布局、零分核分支，直打四个 1.4 μs 量级的测试点。
-- **按实测落桶分核**：用「固定核函数只改核数上限」的 A/B 提交夹出各测试点的真实规模，再写成分档策略（≥ 2M 满核、262K–2M 半核、12K–262K 四分之一核、更小 2–4 核），总分由此从 59.22 升到 72.60。
-- **精确开方**：保留 `Sqrt + Div`。910B 真机实测 `Rsqrt` 相对误差 1.86e-3–1.98e-3，超出 rstd 容差（rtol 1.53e-5）两个数量级，曾因此线上报 Wrong Answer。
-
-瓶颈怎么一步步定位的见 [优化说明.md](优化说明.md)。
-
-## 本地验证
+各目录只放算子本体，不含赛事下发的 `starter_project.zip`。本地验证：
 
 ```
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 bash run.sh npu
 ```
 
-需要赛事下发的 `starter_project.zip`，本仓库只放算子本体。开发机是 910B4（40 AIV），评测机是 910B2（48 AIV），分核策略写成 `availCores` 的比例，绝对耗时以评测机为准。
+## 四道题下来最有用的四条
 
-两条环境边界：
+1. **平台计分是设备侧 profiling，本地 harness 的墙钟不是。** 本地单次同步调用自带约 10 μs 底噪，改成每轮申请释放显存后还要再加 30 μs host 开销。版本间 A/B 只认 `msprof --application="./sample 0" --output=./po --ai-core=on --aicpu=off` 读出的 `Task Duration`。
+2. **每轮申请的 ACL 资源必须在本轮内释放。** host 侧用 `static` 缓存 `aclrtMalloc` 出来的指针跨轮复用，会在 profiling 阶段被判 Runtime Error，整题 0 分。本地 harness 不做这项审计，本地全过不代表平台能过。
+3. **开发机和评测机核数不同，分核临界点会移位。** 分核策略要写成 `availableCoreNum` 的比例，不能硬编码 40 或 48。Softmax 那道题开发机复现不出的平台退化，很可能就出在这里。
+4. **`latest` 计分的题，最后一次提交是全部赌注。** 详见 [01-softmax/优化说明.md](01-softmax/优化说明.md)。
 
-1. 开发机上复用已有容器，新建 Docker 容器会让 `npu-smi info` 报 `-8020`、ACL 返回 `500000`。
-2. 单次同步调用自带约 10 μs 底噪，测小形状要么连续入队 N 次只同步一次，要么用 `msprof --application="./sample 0" --output=./po --ai-core=on --aicpu=off` 读 `op_summary_*.csv` 的 Task Duration。
-
-必测形状：`[5, 37]`（非对齐质数列）、`[1, 12, 1024]`（对齐多行）、`[64, 128]`、`[64, 16]`、`[1, 1]`（单元素边界）、`[32, 256]`、`[2048, 100]`（长瘦单块防溢出）、`[3, 4096]`（最大末维）。每个形状对应的风险点见 [优化说明.md](优化说明.md) 最后一节。
+更多环境细节和踩过的坑见 [平台与环境.md](平台与环境.md)。
